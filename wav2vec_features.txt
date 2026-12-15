@@ -1,0 +1,178 @@
+"""
+Extract wav2vec2 embeddings for every ASVspoof split (runs on a normal laptop CPU).
+
+For each audio file we store, for ALL 13 transformer layers, the mean and standard
+deviation over time of the hidden states -> array of shape (13, 1536) per file.
+train_deep.py then finds out which layer separates genuine / spoof best.
+
+Usage:
+    python wav2vec_features.py            # full run (resumable: just run it again if interrupted)
+    python wav2vec_features.py 200        # quick test: 200 files per split (100 genuine + 100 spoof)
+
+First run downloads the pretrained model (~360 MB) once from huggingface.co.
+Expect roughly 0.3-1 second per file on a laptop CPU, so the full dataset (~18,000
+files) takes a few hours. You can stop with Ctrl+C at any time and re-run to continue.
+"""
+import os
+import sys
+import time
+import warnings
+import numpy as np
+import librosa
+
+warnings.filterwarnings("ignore")
+
+import torch
+from transformers import Wav2Vec2Model, Wav2Vec2FeatureExtractor
+
+import config
+
+MODEL_NAME = "facebook/wav2vec2-base"
+SR = 16000
+MAX_SECONDS = 6          # crop long files for speed
+MIN_SECONDS = 1          # wrap-pad very short files
+CHUNK = 500              # files per saved checkpoint
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+GENUINE_WORDS = ("genuine", "bonafide", "real")
+
+
+# ---------------------------------------------------------------- model
+def load_model():
+    torch.set_num_threads(os.cpu_count() or 4)
+    extractor = Wav2Vec2FeatureExtractor.from_pretrained(MODEL_NAME)
+    model = Wav2Vec2Model.from_pretrained(MODEL_NAME).eval()
+    return extractor, model
+
+
+@torch.inference_mode()
+def embed_waveform(y, extractor, model):
+    """y: float32 mono waveform at 16 kHz -> array (13, 1536) float16 (mean | std per layer)."""
+    y = np.asarray(y, dtype=np.float32)
+    if len(y) < SR * MIN_SECONDS:
+        y = np.pad(y, (0, SR * MIN_SECONDS - len(y)), mode="wrap")
+    y = y[: SR * MAX_SECONDS]
+
+    inputs = extractor(y, sampling_rate=SR, return_tensors="pt")
+    out = model(inputs.input_values, output_hidden_states=True)
+    hs = torch.stack(out.hidden_states)[:, 0]            # (13, T, 768)
+    mean = hs.mean(dim=1)                                # (13, 768)
+    std = hs.std(dim=1)                                  # (13, 768)
+    emb = torch.cat([mean, std], dim=1)                  # (13, 1536)
+    return np.nan_to_num(emb.numpy()).astype(np.float16)
+
+
+def embed_file(path, extractor, model):
+    y, _ = librosa.load(path, sr=SR, mono=True)
+    return embed_waveform(y, extractor, model)
+
+
+# ---------------------------------------------------------------- dataset
+def list_items(wav_dir, protocol_file, limit=None):
+    """Same file/label resolution as features.build_dataset. Returns [(path, 'genuine'|'spoof')]."""
+    if not os.path.exists(protocol_file) or not os.path.exists(wav_dir):
+        print(f"[WARNING] Path error. Check wav_dir '{wav_dir}' or protocol '{protocol_file}'")
+        return []
+
+    with open(protocol_file, "r") as f:
+        lines = [ln.strip().split() for ln in f if len(ln.strip().split()) >= 2]
+
+    if limit is not None:
+        half = limit // 2
+        gen = [l for l in lines if l[1].lower() in GENUINE_WORDS][:half]
+        spo = [l for l in lines if l[1].lower() not in GENUINE_WORDS][:half]
+        lines = gen + spo
+
+    items = []
+    for parts in lines:
+        filename = parts[0]
+        label = "genuine" if parts[1].lower() in GENUINE_WORDS else "spoof"
+        base = os.path.splitext(filename)[0]
+        candidates = [
+            os.path.join(wav_dir, filename),
+            os.path.join(wav_dir, f"{base}.wav"),
+            os.path.join(wav_dir, f"{base}.flac"),
+        ]
+        path = next((p for p in candidates if os.path.exists(p)), None)
+        if path:
+            items.append((path, label))
+    return items
+
+
+def build_split(name, wav_dir, protocol_file, extractor, model, limit=None):
+    final_path = os.path.join(BASE_DIR, f"w2v_{name}{'_quick' if limit else ''}.npz")
+    if os.path.exists(final_path):
+        print(f"[{name}] already done -> {os.path.basename(final_path)}")
+        return
+
+    items = list_items(wav_dir, protocol_file, limit)
+    if not items:
+        print(f"[{name}] no files found, skipping.")
+        return
+
+    part_dir = os.path.join(BASE_DIR, f"w2v_parts{'_quick' if limit else ''}", name)
+    os.makedirs(part_dir, exist_ok=True)
+
+    n_chunks = (len(items) + CHUNK - 1) // CHUNK
+    start_time = time.time()
+    done_files = 0
+    print(f"\n[{name}] {len(items)} files in {n_chunks} chunks")
+
+    for c in range(n_chunks):
+        part_path = os.path.join(part_dir, f"part_{c:04d}.npz")
+        chunk_items = items[c * CHUNK:(c + 1) * CHUNK]
+        if os.path.exists(part_path):
+            done_files += len(chunk_items)
+            continue
+
+        X, y = [], []
+        for i, (path, label) in enumerate(chunk_items, 1):
+            try:
+                X.append(embed_file(path, extractor, model))
+                y.append(label)
+            except Exception as e:
+                print(f"  skipped {os.path.basename(path)}: {e}")
+            if i % 50 == 0:
+                elapsed = time.time() - start_time
+                seen = done_files + i
+                rate = elapsed / max(1, seen - (done_files if done_files else 0))
+                print(f"  [{name}] chunk {c + 1}/{n_chunks}  file {i}/{len(chunk_items)}", flush=True)
+
+        done_files += len(chunk_items)
+        np.savez_compressed(part_path, X=np.array(X, dtype=np.float16), y=np.array(y))
+        elapsed = time.time() - start_time
+        print(f"  [{name}] saved chunk {c + 1}/{n_chunks}  (elapsed {elapsed / 60:.1f} min)", flush=True)
+
+    # Merge all parts into the final split file
+    Xs, ys = [], []
+    for c in range(n_chunks):
+        d = np.load(os.path.join(part_dir, f"part_{c:04d}.npz"))
+        Xs.append(d["X"])
+        ys.append(d["y"])
+    X = np.concatenate(Xs)
+    y = np.concatenate(ys)
+    np.savez_compressed(final_path, X=X, y=y)
+    print(f"[{name}] finished: {X.shape} -> {os.path.basename(final_path)}")
+
+
+def main():
+    limit = int(sys.argv[1]) if len(sys.argv) > 1 else None
+    if limit:
+        print(f"*** QUICK-TEST MODE: {limit} files per split ***")
+
+    print("Loading wav2vec2 (first run downloads ~360 MB)...")
+    extractor, model = load_model()
+
+    splits = [
+        ("train", config.TRAIN_WAV_DIR, config.TRAIN_PROTOCOL),
+        ("dev", config.DEV_WAV_DIR, config.DEV_PROTOCOL),
+        ("eval", config.EVAL_WAV_DIR, config.EVAL_PROTOCOL),
+    ]
+    for name, wav_dir, protocol in splits:
+        build_split(name, wav_dir, protocol, extractor, model, limit)
+
+    print("\nAll done. Next: python train_deep.py" + (" quick" if limit else ""))
+
+
+if __name__ == "__main__":
+    main()

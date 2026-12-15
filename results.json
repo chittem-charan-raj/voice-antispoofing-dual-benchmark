@@ -1,0 +1,9 @@
+{
+  "model": "DSP_542d_HistGB_Platt",
+  "dev_eer": 0.172379,
+  "threshold": 0.419388,
+  "test_eer": 0.225239,
+  "test_auc": 0.86139,
+  "test_accuracy": 0.682023,
+  "test_min_tdcf": 0.588034
+}

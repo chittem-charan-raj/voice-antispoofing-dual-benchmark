@@ -1,0 +1,4 @@
+file,spoof_probability,threshold,verdict
+C:/Users/imcha/Downloads/spoofing/aa.wav,0.4280,0.500,GENUINE
+C:/Users/imcha/Downloads/spoofing/bb.wav,0.5500,0.500,SPOOF
+C:\Users\imcha\AppData\Local\Temp\recording_2972955.wav,0.4420,0.500,GENUINE

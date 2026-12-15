@@ -1,0 +1,15 @@
+{
+  "model": "Wav2Vec2_MultiLayer_Platt",
+  "layers": [
+    1,
+    2,
+    9,
+    12
+  ],
+  "dev_eer": 0.227532,
+  "threshold": -0.227885,
+  "test_eer": 0.241448,
+  "test_auc": 0.824514,
+  "test_accuracy": 0.710882,
+  "test_min_tdcf": 0.677542
+}
