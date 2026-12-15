@@ -1,16 +1,11 @@
-﻿# Python & Virtual Environments
-__pycache__/
+﻿__pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
 venv/
 env/
-
-# Local Backups & Temp Mic Captures
 old_backup/
 recording_*.wav
-
-# Large Datasets & Cached Feature Arrays (>100 MB GitHub limit)
 *.npz
 *.npy
 *.flac
@@ -19,8 +14,6 @@ PA/
 LA/
 data/
 hf_cache/
-
-# OS & Editor Files
 .DS_Store
 Thumbs.db
 .vscode/
